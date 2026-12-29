@@ -69,6 +69,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [selectedOsPrinter, setSelectedOsPrinter] = useState<string>('');
   const [loadingPrinters, setLoadingPrinters] = useState(false);
   const [connectingPrinter, setConnectingPrinter] = useState(false);
+  const [printerScanError, setPrinterScanError] = useState<string | null>(null);
 
   const saveTimerRef = React.useRef<number | null>(null);
 
@@ -81,16 +82,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const res = await fetch('/api/printer/list');
       if (res.ok) {
-        const data = (await res.json()) as { printers?: OsPrinterInfo[] };
+        const data = (await res.json()) as {
+          printers?: OsPrinterInfo[];
+          error?: string | null;
+        };
         const list = Array.isArray(data.printers) ? data.printers : [];
         setOsPrinters(list);
+        setPrinterScanError(list.length === 0 && data.error ? data.error : null);
         setSelectedOsPrinter((prev) => {
           if (prev && list.some((p) => p.name === prev)) return prev;
           return '';
         });
       }
     } catch {
-      // Ignore transient network errors; status message will report unavailability on connect
+      setPrinterScanError('Could not reach local server to scan installed printers.');
     } finally {
       setLoadingPrinters(false);
     }
@@ -1025,37 +1030,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               {draft.printer.connectionMethod === 'usb-driver' && (
-                <div className="flex flex-wrap items-end gap-3 p-4 rounded-xl bg-[#FAF5F5] border border-[#4A3436]/15">
-                  <label className="block flex-1 min-w-[220px] space-y-1.5">
-                    <span className="text-xs font-medium">
-                      Installed OS Printer (USB / Wi-Fi / Network)
-                    </span>
-                    <select
-                      value={selectedOsPrinter}
-                      onChange={(e) => setSelectedOsPrinter(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#4A3436]/15 text-sm"
-                    >
-                      <option value="">
-                        Auto-Detect Best Physical Printer ({osPrinters.filter((p) => !p.isVirtual).length} physical found)
-                      </option>
-                      {osPrinters.map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {p.name}
-                          {p.isDefault ? ' (Default)' : ''}
-                          {p.isVirtual ? ' (Virtual)' : ''}
+                <div className="space-y-2 p-4 rounded-xl bg-[#FAF5F5] border border-[#4A3436]/15">
+                  <div className="flex flex-wrap items-end gap-3">
+                    <label className="block flex-1 min-w-[220px] space-y-1.5">
+                      <span className="text-xs font-medium">
+                        Installed OS Printer (USB / Wi-Fi / Network)
+                      </span>
+                      <select
+                        value={selectedOsPrinter}
+                        onChange={(e) => setSelectedOsPrinter(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#4A3436]/15 text-sm"
+                      >
+                        <option value="">
+                          Auto-Detect Best Physical Printer ({osPrinters.filter((p) => !p.isVirtual).length} physical found)
                         </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button
-                    type="button"
-                    disabled={loadingPrinters}
-                    onClick={() => void refreshOsPrinters()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white border border-[#4A3436]/15 text-xs font-medium text-[#2B2324] cursor-pointer disabled:opacity-60"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${loadingPrinters ? 'animate-spin' : ''}`} />
-                    <span>{loadingPrinters ? 'Scanning...' : 'Refresh Printers'}</span>
-                  </button>
+                        {osPrinters.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name}
+                            {p.isDefault ? ' (Default)' : ''}
+                            {p.isVirtual ? ' (Virtual)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={loadingPrinters}
+                      onClick={() => void refreshOsPrinters()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white border border-[#4A3436]/15 text-xs font-medium text-[#2B2324] cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${loadingPrinters ? 'animate-spin' : ''}`} />
+                      <span>{loadingPrinters ? 'Scanning...' : 'Refresh Printers'}</span>
+                    </button>
+                  </div>
+                  {printerScanError && osPrinters.length === 0 && (
+                    <p className="text-[11px] text-[#8E2E3B] break-words">
+                      Scan details: {printerScanError}
+                    </p>
+                  )}
                 </div>
               )}
 

@@ -204,9 +204,17 @@ export function createApiRouter(engine: BoothSessionEngine, io: import('socket.i
   router.get('/printer/list', async (_req, res) => {
     try {
       const printers = await printerService.listOsPrinters();
-      res.json({ printers, status: printerService.getStatus() });
-    } catch {
-      res.json({ printers: [], status: printerService.getStatus() });
+      res.json({
+        printers,
+        status: printerService.getStatus(),
+        error: printers.length === 0 ? printerService.getLastDiscoveryError() : null,
+      });
+    } catch (err) {
+      res.json({
+        printers: [],
+        status: printerService.getStatus(),
+        error: err instanceof Error ? err.message : 'Failed to query OS printers.',
+      });
     }
   });
 

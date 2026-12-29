@@ -1,6 +1,7 @@
 import { execFile } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
+import path from 'path';
 import { promisify } from 'util';
 import {
   DeviceConnectionState,
@@ -133,12 +134,148 @@ export class ModularPrinterService implements PrinterAdapter {
   private bleConnected = false;
   private osPrinterName: string | null = null;
 
+  private lastDiscoveryError: string | null = null;
+
+  public getLastDiscoveryError(): string | null {
+    return this.lastDiscoveryError;
+  }
+
+  private getWindowsExe(relativePath: string, fallback: string): string {
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR;
+    if (sysRoot) {
+      const candidate = path.join(sysRoot, relativePath);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    return fallback;
+  }
+
+  private async runWindowsPowerShell(
+    script: string,
+    options?: { timeout?: number; env?: NodeJS.ProcessEnv }
+  ): Promise<{ stdout: string; stderr: string }> {
+    const psExe = this.getWindowsExe(
+      path.join('System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      'powershell.exe'
+    );
+    const wrapped = [
+      '$ProgressPreference = "SilentlyContinue"',
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      script,
+    ].join('\n');
+    const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
+    return execFileAsync(
+      psExe,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      {
+        timeout: options?.timeout ?? 15000,
+        windowsHide: true,
+        maxBuffer: 1024 * 1024,
+        env: options?.env,
+      }
+    );
+  }
+
+  private parseWindowsPrinterJson(stdout: string): OsPrinterInfo[] {
+    const cleaned = stdout.replace(/^\uFEFF/, '').trim();
+    if (!cleaned || cleaned === 'null') return [];
+    const parsed: unknown = JSON.parse(cleaned);
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    const printers: OsPrinterInfo[] = [];
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+      if (!name) continue;
+      printers.push({
+        name,
+        isDefault: Boolean(rec.isDefault),
+        isVirtual: isVirtualPrinterName(name),
+        portName: typeof rec.portName === 'string' && rec.portName ? rec.portName : undefined,
+        status: typeof rec.status === 'string' && rec.status ? rec.status : undefined,
+      });
+    }
+    return sortPrinters(printers);
+  }
+
+  private async listWindowsPrintersFromRegistry(): Promise<OsPrinterInfo[]> {
+    const regExe = this.getWindowsExe(path.join('System32', 'reg.exe'), 'reg.exe');
+    let defaultName: string | null = null;
+    try {
+      const { stdout } = await execFileAsync(
+        regExe,
+        ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows', '/v', 'Device'],
+        { timeout: 5000, windowsHide: true }
+      );
+      const match = /Device\s+REG_SZ\s+([^,\r\n]+)/i.exec(stdout);
+      if (match && match[1].trim()) {
+        defaultName = match[1].trim();
+      }
+    } catch {
+      // No default printer key in HKCU
+    }
+
+    const printers: OsPrinterInfo[] = [];
+    try {
+      const { stdout } = await execFileAsync(
+        regExe,
+        ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices'],
+        { timeout: 5000, windowsHide: true }
+      );
+      for (const line of stdout.split(/\r?\n/)) {
+        const match = /^\s*(.+?)\s+REG_SZ\s+(.+)$/i.exec(line);
+        if (!match) continue;
+        const name = match[1].trim();
+        if (!name || name.toLowerCase() === '(default)') continue;
+        printers.push({
+          name,
+          isDefault: defaultName !== null && name.toLowerCase() === defaultName.toLowerCase(),
+          isVirtual: isVirtualPrinterName(name),
+        });
+      }
+    } catch {
+      // Fall through to HKLM check
+    }
+
+    if (printers.length === 0) {
+      try {
+        const { stdout } = await execFileAsync(
+          regExe,
+          ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers'],
+          { timeout: 5000, windowsHide: true }
+        );
+        const prefix = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\';
+        for (const line of stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed.toLowerCase().startsWith(prefix.toLowerCase())) continue;
+          const name = trimmed.slice(prefix.length).trim();
+          if (!name || name.includes('\\')) continue;
+          printers.push({
+            name,
+            isDefault: defaultName !== null && name.toLowerCase() === defaultName.toLowerCase(),
+            isVirtual: isVirtualPrinterName(name),
+          });
+        }
+      } catch {
+        // Ignore if HKLM cannot be queried
+      }
+    }
+
+    return sortPrinters(printers);
+  }
+
   private async listWindowsPrinters(): Promise<OsPrinterInfo[]> {
-    // Attempt 1: Modern Get-Printer + default printer check (works on Windows 8/10/11)
+    const errors: string[] = [];
+
+    // Attempt 1: Modern Get-Printer + default printer check (Windows 8/10/11)
     const psGetPrinter = [
       '$ErrorActionPreference = "Stop"',
       '$defName = $null',
-      'try { Add-Type -AssemblyName System.Drawing; $defName = (New-Object System.Drawing.Printing.PrinterSettings).PrinterName } catch {}',
+      'try {',
+      '  Add-Type -AssemblyName System.Drawing',
+      '  $defName = (New-Object System.Drawing.Printing.PrinterSettings).PrinterName',
+      '} catch {}',
       '$items = @(Get-Printer | ForEach-Object {',
       '  [PSCustomObject]@{',
       '    name = [string]$_.Name',
@@ -148,7 +285,7 @@ export class ModularPrinterService implements PrinterAdapter {
       '  }',
       '})',
       '$items | ConvertTo-Json -Compress',
-    ].join('; ');
+    ].join('\n');
 
     // Attempt 2: CIM Win32_Printer fallback
     const psCim = [
@@ -162,7 +299,7 @@ export class ModularPrinterService implements PrinterAdapter {
       '  }',
       '})',
       '$items | ConvertTo-Json -Compress',
-    ].join('; ');
+    ].join('\n');
 
     // Attempt 3: Pure .NET InstalledPrinters fallback (no WMI/CIM service required)
     const psDotNet = [
@@ -179,41 +316,44 @@ export class ModularPrinterService implements PrinterAdapter {
       '  }',
       '})',
       '$items | ConvertTo-Json -Compress',
-    ].join('; ');
+    ].join('\n');
 
-    for (const script of [psGetPrinter, psCim, psDotNet]) {
+    const attempts: Array<{ label: string; script: string }> = [
+      { label: 'Get-Printer', script: psGetPrinter },
+      { label: 'Win32_Printer', script: psCim },
+      { label: 'InstalledPrinters', script: psDotNet },
+    ];
+
+    for (const attempt of attempts) {
       try {
-        const { stdout } = await execFileAsync(
-          'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-          { timeout: 15000, windowsHide: true, maxBuffer: 1024 * 1024 }
-        );
-        const raw = stdout.trim();
-        if (!raw) continue;
-        const parsed: unknown = JSON.parse(raw);
-        const arr = Array.isArray(parsed) ? parsed : [parsed];
-        const printers: OsPrinterInfo[] = [];
-        for (const item of arr) {
-          if (!item || typeof item !== 'object') continue;
-          const rec = item as Record<string, unknown>;
-          const name = typeof rec.name === 'string' ? rec.name.trim() : '';
-          if (!name) continue;
-          printers.push({
-            name,
-            isDefault: Boolean(rec.isDefault),
-            isVirtual: isVirtualPrinterName(name),
-            portName: typeof rec.portName === 'string' && rec.portName ? rec.portName : undefined,
-            status: typeof rec.status === 'string' && rec.status ? rec.status : undefined,
-          });
-        }
+        const { stdout } = await this.runWindowsPowerShell(attempt.script, { timeout: 15000 });
+        const printers = this.parseWindowsPrinterJson(stdout);
         if (printers.length > 0) {
-          return sortPrinters(printers);
+          this.lastDiscoveryError = null;
+          return printers;
         }
-      } catch {
-        // Try next Windows printer enumeration method
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${attempt.label}: ${msg.split(/\r?\n/)[0]}`);
       }
     }
 
+    // Attempt 4: Instant Windows Registry fallback (no PowerShell/WMI required)
+    try {
+      const regPrinters = await this.listWindowsPrintersFromRegistry();
+      if (regPrinters.length > 0) {
+        this.lastDiscoveryError = null;
+        return regPrinters;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`Registry: ${msg.split(/\r?\n/)[0]}`);
+    }
+
+    this.lastDiscoveryError = errors.length > 0 ? errors.join(' | ') : null;
+    if (this.lastDiscoveryError) {
+      console.warn('[printer] Windows printer discovery failed:', this.lastDiscoveryError);
+    }
     return [];
   }
 
@@ -324,20 +464,15 @@ export class ModularPrinterService implements PrinterAdapter {
       '}',
     ].join('\n');
 
-    await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psPrintScript],
-      {
-        timeout: 30000,
-        windowsHide: true,
-        env: {
-          ...process.env,
-          MS_PRINT_IMAGE: imagePath,
-          MS_PRINT_NAME: printerName || '',
-          MS_PRINT_COPIES: String(safeCopies),
-        },
-      }
-    );
+    await this.runWindowsPowerShell(psPrintScript, {
+      timeout: 30000,
+      env: {
+        ...process.env,
+        MS_PRINT_IMAGE: imagePath,
+        MS_PRINT_NAME: printerName || '',
+        MS_PRINT_COPIES: String(safeCopies),
+      },
+    });
   }
 
   private async sendTestPageToWindowsPrinter(printerName: string | null): Promise<void> {
@@ -369,7 +504,7 @@ export class ModularPrinterService implements PrinterAdapter {
       '      $e.Graphics.DrawRectangle($pen, $r.X, $r.Y, $r.Width, $r.Height)',
       '      $e.Graphics.DrawString("Moment Studio", $titleFont, $brush, [float]($r.X + 40), [float]($r.Y + 48))',
       '      $e.Graphics.DrawString("A4 Silent Print Alignment Test", $bodyFont, $brush, [float]($r.X + 40), [float]($r.Y + 100))',
-      '      $e.Graphics.DrawString("Printer: " + $doc.PrinterSettings.PrinterName, $bodyFont, $brush, [float]($r.X + 40), [float]($r.Y + 136))',
+      '      $e.Graphics.DrawString("Printer: " + $sender.PrinterSettings.PrinterName, $bodyFont, $brush, [float]($r.X + 40), [float]($r.Y + 136))',
       '      $e.Graphics.DrawString("Paper: A4 (210 x 297 mm) - No Dialog Mode", $bodyFont, $brush, [float]($r.X + 40), [float]($r.Y + 166))',
       '      $e.Graphics.DrawString("Timestamp: " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $bodyFont, $brush, [float]($r.X + 40), [float]($r.Y + 196))',
       '    } finally {',
@@ -383,18 +518,13 @@ export class ModularPrinterService implements PrinterAdapter {
       '}',
     ].join('\n');
 
-    await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psTestScript],
-      {
-        timeout: 30000,
-        windowsHide: true,
-        env: {
-          ...process.env,
-          MS_PRINT_NAME: printerName || '',
-        },
-      }
-    );
+    await this.runWindowsPowerShell(psTestScript, {
+      timeout: 30000,
+      env: {
+        ...process.env,
+        MS_PRINT_NAME: printerName || '',
+      },
+    });
   }
 
   private async sendFileToOsSpooler(request: {
@@ -412,17 +542,10 @@ export class ModularPrinterService implements PrinterAdapter {
       }
       if (request.pdfPath && fs.existsSync(request.pdfPath)) {
         for (let i = 0; i < safeCopies; i++) {
-          await execFileAsync(
-            'powershell.exe',
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              'Start-Process -FilePath $env:MS_PRINT_PDF -Verb Print -WindowStyle Hidden',
-            ],
+          await this.runWindowsPowerShell(
+            'Start-Process -FilePath $env:MS_PRINT_PDF -Verb Print -WindowStyle Hidden',
             {
               timeout: 15000,
-              windowsHide: true,
               env: { ...process.env, MS_PRINT_PDF: request.pdfPath },
             }
           );
@@ -548,8 +671,9 @@ export class ModularPrinterService implements PrinterAdapter {
     this.osPrinterName = null;
     this.state = 'error';
     this.deviceName = 'No OS Printer Found';
-    this.message =
-      'No installed printer was detected on this server. Make sure your printer is plugged in, turned on, installed in OS Printers & Scanners, and run Moment Studio locally on that PC.';
+    this.message = this.lastDiscoveryError
+      ? `No installed printer was detected (${this.lastDiscoveryError}). Make sure your printer is turned on and installed in OS Printers & Scanners.`
+      : 'No installed printer was detected on this server. Make sure your printer is plugged in, turned on, installed in OS Printers & Scanners, and run Moment Studio locally on that PC.';
     return this.getStatus();
   }
 
